@@ -1,84 +1,98 @@
-from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
-import io
-import re
-import json
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
 from reportlab.pdfgen import canvas
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from pypdf import PdfReader, PdfWriter
+from reportlab.pdfbase import pdfmetrics
+import os
+import uuid
+import json
+from google.cloud import storage
+from google.oauth2 import service_account
+from datetime import timedelta
 
 app = FastAPI()
 
-# ■ PDF生成機能（ロジックは同じ）
-def create_pdf(name, birthday, salary):
-    packet = io.BytesIO()
-    c = canvas.Canvas(packet, pagesize=A4)
+# ★ここにあなたのバケット名を入れる
+BUCKET_NAME = "pocket-roumu-storage"
+
+class UserData(BaseModel):
+    name: str
+    birthday: str
+    salary: int
+
+def get_gcs_credentials():
+    """認証情報を取得する関数（ローカルとクラウドの両対応）"""
+    # 1. ローカルに key.json がある場合（開発用）
+    if os.path.exists("key.json"):
+        return service_account.Credentials.from_service_account_file("key.json")
     
-    # フォント設定（クラウド対応版）
-    try:
-        # 同じフォルダにある ipaexg.ttf を読み込む
-        pdfmetrics.registerFont(TTFont('IPAexGothic', 'ipaexg.ttf'))
-        c.setFont('IPAexGothic', 11)
-    except Exception as e:
-        print(f"フォント読み込みエラー: {e}")
-        c.setFont("Helvetica", 11) # 最悪の場合は英語フォントで逃げる
-
-    # データの掃除（数字だけ抜き出す）
-    salary_str = str(salary)
-    salary_clean = re.sub(r'[^\d]', '', salary_str)
-    if not salary_clean: salary_clean = "0"
-    salary_int = int(salary_clean)
-
-    # 座標指定
-    c.drawString(120, 650, str(name))
-    c.drawString(250, 650, str(birthday))
-    c.drawString(400, 500, f"{salary_int:,}")
-
-    c.save()
-    packet.seek(0)
+    # 2. Render環境変数に JSON がある場合（本番用）
+    creds_json = os.environ.get("GOOGLE_CREDENTIALS_JSON")
+    if creds_json:
+        creds_dict = json.loads(creds_json)
+        return service_account.Credentials.from_service_account_info(creds_dict)
     
-    try:
-        existing_pdf = PdfReader(open("template.pdf", "rb"))
-        output = PdfWriter()
-        page = existing_pdf.pages[0]
-        page.merge_page(PdfReader(packet).pages[0])
-        output.add_page(page)
-        
-        output_path = "final_result.pdf"
-        with open(output_path, "wb") as f:
-            output.write(f)
-        return output_path
-    except FileNotFoundError:
-        return None
+    return None
 
-# ■ 無敵のAPI窓口（どんなデータでも受け取る！）
+def upload_to_gcs(file_path, destination_blob_name):
+    """Google Cloud Storageにアップロードして署名付きURLを取得"""
+    creds = get_gcs_credentials()
+    if not creds:
+        raise Exception("Googleクラウドの認証情報が見つかりません！")
+
+    storage_client = storage.Client(credentials=creds)
+    bucket = storage_client.bucket(BUCKET_NAME)
+    blob = bucket.blob(destination_blob_name)
+
+    # アップロード
+    blob.upload_from_filename(file_path)
+
+    # ダウンロード用URLの発行（有効期限1時間）
+    url = blob.generate_signed_url(
+        version="v4",
+        expiration=timedelta(hours=1),
+        method="GET"
+    )
+    return url
+
 @app.post("/generate-pdf/")
-async def generate_pdf_endpoint(request: Request):
-    # 1. 生のデータを文字として受け取る
-    body_bytes = await request.body()
-    body_text = body_bytes.decode('utf-8')
-    print(f"★届いたデータ: {body_text}")  # ログ確認用
-
-    # 2. 余計なマークダウン（```json など）を消去する
-    clean_text = body_text.replace("```json", "").replace("```", "").strip()
-
-    # 3. 無理やりJSONに戻す
+async def generate_pdf(data: UserData):
     try:
-        data = json.loads(clean_text)
-    except json.JSONDecodeError:
-        return JSONResponse(status_code=400, content={"error": "JSONとして読めませんでした", "received": body_text})
+        # 1. PDFを作成
+        filename = f"result_{uuid.uuid4()}.pdf"
+        c = canvas.Canvas(filename)
 
-    # 4. データを取り出す（無ければ空文字を入れる）
-    name = data.get("name", "名無し")
-    birthday = data.get("birthday", "不明")
-    salary = data.get("salary", "0")
+        # フォント設定
+        try:
+            pdfmetrics.registerFont(TTFont('IPAexGothic', 'ipaexg.ttf'))
+            c.setFont('IPAexGothic', 11)
+        except:
+            c.setFont("Helvetica", 11)
 
-    # 5. PDF作成
-    pdf_path = create_pdf(name, birthday, salary)
-    
-    if pdf_path:
-        return FileResponse(pdf_path, filename="shikaku_syutoku.pdf", media_type="application/pdf")
-    else:
-        return {"error": "テンプレートが見つかりません"}
+        # データを書き込む（座標は調整済み）
+        c.drawString(120, 650, str(data.name))
+        c.drawString(250, 650, str(data.birthday))
+        c.drawString(400, 650, f"{data.salary:,}")
+
+        c.save()
+
+        # 2. クラウド倉庫(GCS)にアップロード
+        try:
+            download_url = upload_to_gcs(filename, filename)
+        except Exception as e:
+            print(f"アップロードエラー: {e}")
+            raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
+
+        # 3. 使い終わったローカルのPDFは消す（お掃除）
+        if os.path.exists(filename):
+            os.remove(filename)
+
+        # 4. URLをDifyに返す
+        return {
+            "status": "success",
+            "message": "PDF created and uploaded",
+            "download_url": download_url
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
